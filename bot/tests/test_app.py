@@ -2,13 +2,14 @@ import hashlib
 import hmac
 import json
 import os
+import asyncio
 import unittest
 import uuid
 
 import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 from app.database import Database
-from app.main import create_app, create_discord_bot, product_command
+from app.main import create_app, create_discord_bot, github_issue_worker, product_command
 
 
 class MemoryStore:
@@ -27,25 +28,19 @@ class MemoryStore:
     async def save_github_event(self, *args):
         self.github_event = args
 
-    async def save_discord_feedback(self, *args):
+    async def save_discord_feedback(self, *args, **kwargs):
         self.discord_feedback = args
+        self.feedback_options = kwargs
         return True
 
     async def configure_channel(self, *args):
         self.channel_configuration = args
 
-    async def channel_enabled(self, *args):
-        return True
-
-    async def list_discord_feedback(self, guild_id, channel_id, feedback_id=None):
-        self.feedback_query = (guild_id, channel_id, feedback_id)
-        return [{'id': 7, 'content': 'Feedback from this channel', 'source_url': None}]
-
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_discord_commands_are_registered(self):
         bot = create_discord_bot(None, {})
-        self.assertEqual({command.name for command in bot.tree.get_commands()}, {'issues', 'issue', 'requests', 'feedback', 'feedback-channel', 'Submit feedback'})
+        self.assertEqual({command.name for command in bot.tree.get_commands()}, {'feedback', 'feedback-channel', 'Submit feedback'})
         await bot.close()
 
     async def test_signature_routing_and_commands(self):
@@ -102,20 +97,49 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.channel_configuration, ('1', '2', '3', True))
         await bot.close()
 
-    async def test_issues_lists_only_the_current_channel(self):
+    async def test_explicit_feedback_is_queued_for_public_repository(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, patch
         store = MemoryStore()
         bot = create_discord_bot(store, {})
-        interaction = SimpleNamespace(guild_id=1, channel_id=2, permissions=SimpleNamespace(read_message_history=False), response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
-        command = bot.tree.get_command('issues')
-        await command.callback(interaction)
-        self.assertFalse(hasattr(store, 'feedback_query'))
-        interaction.permissions.read_message_history = True
-        await command.callback(interaction)
-        self.assertEqual(store.feedback_query, ('1', '2', None))
-        self.assertIn('Feedback from this channel', interaction.followup.send.await_args.args[0])
+        interaction = SimpleNamespace(guild_id=1, channel_id=2, id=4, user=SimpleNamespace(id=3), response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+        command = bot.tree.get_command('feedback')
+        with patch.dict(os.environ, {'GITHUB_PUBLISH_REPOSITORY': 'Owner/Repo'}):
+            await command.callback(interaction, 'Please add PDF export')
+        self.assertEqual(store.feedback_options['publish_repository'], 'owner/repo')
+        self.assertIn('public GitHub issue', interaction.followup.send.await_args.args[0])
         await bot.close()
+
+    async def test_issue_worker_posts_explicit_submission(self):
+        done = asyncio.Event()
+        class Store:
+            async def claim_github_issue(self):
+                return {'feedback_id': 17, 'repository': 'owner/repo', 'content': 'PDF export\nPlease add PDF export.'}
+            async def complete_github_issue(self, feedback_id, url):
+                self.completed = (feedback_id, url)
+                done.set()
+            async def fail_github_issue(self, *args):
+                self.failed = args
+                done.set()
+        class Response:
+            status = 201
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def json(self): return {'html_url': 'https://github.com/owner/repo/issues/3'}
+        class Session:
+            def post(self, url, **kwargs):
+                self.url, self.payload = url, kwargs['json']
+                return Response()
+        store, session = Store(), Session()
+        task = asyncio.create_task(github_issue_worker(store, session, 'test-token'))
+        try:
+            await asyncio.wait_for(done.wait(), timeout=2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(session.url, 'https://api.github.com/repos/owner/repo/issues')
+        self.assertEqual(session.payload['title'], 'PDF export')
+        self.assertEqual(store.completed, (17, 'https://github.com/owner/repo/issues/3'))
 
 
 @unittest.skipUnless(os.environ.get('TEST_DATABASE_URL'), 'TEST_DATABASE_URL not set')

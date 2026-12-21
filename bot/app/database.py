@@ -38,6 +38,7 @@ class Database:
             "CREATE TABLE IF NOT EXISTS notification_outbox (id bigserial PRIMARY KEY, delivery_id text NOT NULL REFERENCES github_deliveries(delivery_id), destination text NOT NULL, content text NOT NULL, status text NOT NULL DEFAULT 'pending', attempts integer NOT NULL DEFAULT 0, next_attempt_at timestamptz NOT NULL DEFAULT now(), locked_until timestamptz, last_error text, UNIQUE(delivery_id, destination))",
             "CREATE TABLE IF NOT EXISTS discord_feedback_channels (guild_id text NOT NULL, channel_id text NOT NULL, configured_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (guild_id, channel_id))",
             "CREATE TABLE IF NOT EXISTS discord_feedback (id bigserial PRIMARY KEY, guild_id text NOT NULL, channel_id text NOT NULL, source_id text NOT NULL, source_kind text NOT NULL, message_id text, author_id text NOT NULL, content text NOT NULL, source_url text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (guild_id, source_kind, source_id))",
+            "CREATE TABLE IF NOT EXISTS github_issue_jobs (feedback_id bigint PRIMARY KEY REFERENCES discord_feedback(id), repository text NOT NULL, status text NOT NULL DEFAULT 'pending', issue_url text, last_error text, created_at timestamptz NOT NULL DEFAULT now())",
             "CREATE TABLE IF NOT EXISTS github_events (delivery_id text PRIMARY KEY, repository text NOT NULL, installation_id bigint, event_type text NOT NULL, action text, payload jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now())",
         ]
         for statement in statements:
@@ -55,11 +56,29 @@ class Database:
     async def channel_enabled(self, guild_id, channel_id):
         return bool(await self.query("SELECT 1 FROM discord_feedback_channels WHERE guild_id=$1 AND channel_id=$2", [guild_id, channel_id]))
 
-    async def save_discord_feedback(self, guild_id, channel_id, source_id, source_kind, message_id, author_id, content, source_url):
+    async def save_discord_feedback(self, guild_id, channel_id, source_id, source_kind, message_id, author_id, content, source_url, publish_repository=None):
+        if publish_repository:
+            rows = await self.query("""WITH saved AS (INSERT INTO discord_feedback(guild_id,channel_id,source_id,source_kind,message_id,author_id,content,source_url)
+              SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE EXISTS (SELECT 1 FROM discord_feedback_channels WHERE guild_id=$1 AND channel_id=$2)
+              ON CONFLICT(guild_id,source_kind,source_id) DO NOTHING RETURNING id)
+              INSERT INTO github_issue_jobs(feedback_id,repository) SELECT id,$9 FROM saved RETURNING feedback_id""", [guild_id, channel_id, source_id, source_kind, message_id, author_id, content, source_url, publish_repository])
+            return bool(rows)
         rows = await self.query("""INSERT INTO discord_feedback(guild_id,channel_id,source_id,source_kind,message_id,author_id,content,source_url)
           SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE EXISTS (SELECT 1 FROM discord_feedback_channels WHERE guild_id=$1 AND channel_id=$2)
           ON CONFLICT(guild_id,source_kind,source_id) DO NOTHING RETURNING id""", [guild_id, channel_id, source_id, source_kind, message_id, author_id, content, source_url])
         return bool(rows)
+
+    async def claim_github_issue(self):
+        rows = await self.query("""UPDATE github_issue_jobs SET status='sending' WHERE feedback_id=(
+          SELECT feedback_id FROM github_issue_jobs WHERE status='pending' ORDER BY feedback_id FOR UPDATE SKIP LOCKED LIMIT 1)
+          RETURNING feedback_id,repository,(SELECT content FROM discord_feedback WHERE id=feedback_id) AS content""")
+        return rows[0] if rows else None
+
+    async def complete_github_issue(self, feedback_id, url):
+        await self.query("UPDATE github_issue_jobs SET status='published',issue_url=$2 WHERE feedback_id=$1", [feedback_id, url])
+
+    async def fail_github_issue(self, feedback_id, message):
+        await self.query("UPDATE github_issue_jobs SET status='needs_review',last_error=$2 WHERE feedback_id=$1", [feedback_id, message[:300]])
 
     async def list_discord_feedback(self, guild_id, channel_id, feedback_id=None):
         if feedback_id is None:
