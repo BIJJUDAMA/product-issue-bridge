@@ -61,6 +61,11 @@ class Database:
           ON CONFLICT(guild_id,source_kind,source_id) DO NOTHING RETURNING id""", [guild_id, channel_id, source_id, source_kind, message_id, author_id, content, source_url])
         return bool(rows)
 
+    async def list_discord_feedback(self, guild_id, channel_id, feedback_id=None):
+        if feedback_id is None:
+            return await self.query("SELECT id,content,source_url FROM discord_feedback WHERE guild_id=$1 AND channel_id=$2 ORDER BY id DESC LIMIT 10", [guild_id, channel_id])
+        return await self.query("SELECT id,content,source_url FROM discord_feedback WHERE guild_id=$1 AND channel_id=$2 AND id=$3", [guild_id, channel_id, feedback_id])
+
     async def record_issue(self, delivery, repo, issue, destinations):
         content = f"New product issue in {repo}: #{issue['number']} {issue['title']}\n{issue['html_url']}"[:1900]
         await self.query("""WITH new_delivery AS (

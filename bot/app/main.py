@@ -183,35 +183,34 @@ def create_discord_bot(db, guild_repos, monitor_messages=False):
 
     bot.tree.add_command(submit_feedback)
 
-    def repos_for(interaction):
-        return guild_repos.get(str(interaction.guild_id), []) if interaction.guild_id else []
-
     async def send_rows(interaction, kind, number=None):
-        repos = repos_for(interaction)
-        if not repos:
-            await interaction.response.send_message("No repositories are configured for this server.", ephemeral=True)
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message("Use this command in a server channel.", ephemeral=True)
+            return
+        if not interaction.permissions.read_message_history:
+            await interaction.response.send_message("You need permission to read message history in this channel.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            rows = await (db.list_requests(repos) if kind == "requests" else db.list_issues(repos, number))
-            if kind == "requests":
-                lines = [f"{r['repository']} #{r['issue_number']} — {str(r['arguments'])[:120]}" for r in rows]
-            else:
-                lines = [f"{r['repository']} #{r['issue_number']} — {str(r['title'])[:120]}\n{r['url']}" for r in rows]
-            await interaction.followup.send(("\n".join(lines) or "No matching records yet.")[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            if not await db.channel_enabled(str(interaction.guild_id), str(interaction.channel_id)):
+                await interaction.followup.send("Feedback collection is not enabled in this channel. A server manager can enable it with /feedback-channel.", ephemeral=True)
+                return
+            rows = await db.list_discord_feedback(str(interaction.guild_id), str(interaction.channel_id), number)
+            lines = [f"#{r['id']} — {str(r['content'])[:120]}" + (f"\n{r['source_url']}" if r['source_url'] else "") for r in rows]
+            await interaction.followup.send(("\n".join(lines) or "No feedback has been collected in this channel yet.")[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             log.exception("Discord command query failed")
             await interaction.followup.send("Could not load records right now.", ephemeral=True)
 
-    @bot.tree.command(name="issues", description="Show recent issues for this server")
+    @bot.tree.command(name="issues", description="Show recent feedback collected in this channel")
     async def issues(interaction: discord.Interaction):
         await send_rows(interaction, "issues")
 
-    @bot.tree.command(name="issue", description="Find an issue by number in this server's repositories")
+    @bot.tree.command(name="issue", description="Find a feedback entry from this channel by its number")
     async def issue(interaction: discord.Interaction, number: int):
         await send_rows(interaction, "issues", number)
 
-    @bot.tree.command(name="requests", description="Show recent product requests for this server")
+    @bot.tree.command(name="requests", description="Show recent feedback collected in this channel")
     async def requests(interaction: discord.Interaction):
         await send_rows(interaction, "requests")
 
@@ -221,10 +220,6 @@ def create_discord_bot(db, guild_repos, monitor_messages=False):
 async def run():
     secret = os.environ["GITHUB_WEBHOOK_SECRET"]
     routes = read_routes()
-    guild_repos = json.loads(os.environ.get("DISCORD_GUILD_REPOS", "{}"))
-    if not isinstance(guild_repos, dict) or any(not str(guild).isdigit() or not isinstance(repos, list) or any(not isinstance(r, str) or r.lower() not in routes for r in repos) for guild, repos in guild_repos.items()):
-        raise ValueError("Invalid DISCORD_GUILD_REPOS")
-    guild_repos = {str(k): [r.lower() for r in v] for k, v in guild_repos.items()}
     async with aiohttp.ClientSession() as session:
         db = Database(os.environ["DATABASE_URL"], session)
         await db.migrate()
@@ -234,7 +229,7 @@ async def run():
         worker = asyncio.create_task(notification_worker(db, session))
         token = os.environ.get("DISCORD_BOT_TOKEN")
         monitor_messages = os.environ.get("DISCORD_MONITOR_MESSAGES", "false").lower() == "true"
-        bot = create_discord_bot(db, guild_repos, monitor_messages) if token else None
+        bot = create_discord_bot(db, {}, monitor_messages) if token else None
         try:
             if bot:
                 async with bot:

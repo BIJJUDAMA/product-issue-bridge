@@ -34,6 +34,13 @@ class MemoryStore:
     async def configure_channel(self, *args):
         self.channel_configuration = args
 
+    async def channel_enabled(self, *args):
+        return True
+
+    async def list_discord_feedback(self, guild_id, channel_id, feedback_id=None):
+        self.feedback_query = (guild_id, channel_id, feedback_id)
+        return [{'id': 7, 'content': 'Feedback from this channel', 'source_url': None}]
+
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_discord_commands_are_registered(self):
@@ -93,6 +100,21 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         interaction.permissions.manage_guild = True
         await command.callback(interaction, channel, True)
         self.assertEqual(store.channel_configuration, ('1', '2', '3', True))
+        await bot.close()
+
+    async def test_issues_lists_only_the_current_channel(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        store = MemoryStore()
+        bot = create_discord_bot(store, {})
+        interaction = SimpleNamespace(guild_id=1, channel_id=2, permissions=SimpleNamespace(read_message_history=False), response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+        command = bot.tree.get_command('issues')
+        await command.callback(interaction)
+        self.assertFalse(hasattr(store, 'feedback_query'))
+        interaction.permissions.read_message_history = True
+        await command.callback(interaction)
+        self.assertEqual(store.feedback_query, ('1', '2', None))
+        self.assertIn('Feedback from this channel', interaction.followup.send.await_args.args[0])
         await bot.close()
 
 
