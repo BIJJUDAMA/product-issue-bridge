@@ -72,8 +72,18 @@ def create_app(db, secret, routes):
         if event == "ping":
             return web.Response(status=200)
         repo = (payload.get("repository") or {}).get("full_name", "").lower()
-        if repo not in routes:
+        installation = payload.get("installation") or {}
+        installation_id = installation.get("id")
+        if repo not in routes and not isinstance(installation_id, int):
             raise web.HTTPForbidden()
+        allowed_events = {"issues", "issue_comment", "discussion", "discussion_comment", "pull_request", "pull_request_review", "pull_request_review_comment", "check_run", "check_suite", "workflow_run", "release"}
+        if event not in allowed_events:
+            return web.Response(status=200)
+        try:
+            await db.save_github_event(delivery, repo, installation_id, event, payload)
+        except Exception:
+            log.exception("Could not persist GitHub event")
+            raise web.HTTPInternalServerError()
         issue, comment = payload.get("issue") or {}, payload.get("comment") or {}
         command = product_command(comment.get("body")) if event == "issue_comment" and payload.get("action") == "created" else None
         is_issue = event == "issues" and payload.get("action") == "opened"
@@ -83,7 +93,7 @@ def create_app(db, secret, routes):
             raise web.HTTPBadRequest()
         try:
             if is_issue:
-                await db.record_issue(delivery, repo, issue, routes[repo])
+                await db.record_issue(delivery, repo, issue, routes.get(repo, []))
             else:
                 await db.record_command(delivery, repo, issue, comment, command)
         except Exception:
@@ -115,16 +125,63 @@ async def notification_worker(db, session):
         await asyncio.sleep(2)
 
 
-def create_discord_bot(db, guild_repos):
+def create_discord_bot(db, guild_repos, monitor_messages=False):
     class Bot(discord.Client):
         def __init__(self):
-            super().__init__(intents=discord.Intents.default())
+            intents = discord.Intents.default()
+            intents.message_content = monitor_messages
+            super().__init__(intents=intents)
             self.tree = app_commands.CommandTree(self)
 
         async def setup_hook(self):
             await self.tree.sync()
 
+        async def on_message(self, message):
+            if not monitor_messages or not message.guild or message.author.bot or not message.content or not message.content.strip():
+                return
+            try:
+                await db.save_discord_feedback(str(message.guild.id), str(message.channel.id), str(message.id), "message", str(message.id), str(message.author.id), message.content, message.jump_url)
+            except Exception:
+                log.exception("Failed to store Discord message")
+
     bot = Bot()
+
+    @bot.tree.command(name="feedback-channel", description="Enable or disable feedback collection in a channel")
+    @app_commands.default_permissions(manage_guild=True)
+    async def feedback_channel(interaction: discord.Interaction, channel: discord.TextChannel, enabled: bool):
+        if not interaction.guild_id or not interaction.permissions.manage_guild or channel.guild.id != interaction.guild_id:
+            await interaction.response.send_message("Only server managers can change feedback channels.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await db.configure_channel(str(interaction.guild_id), str(channel.id), str(interaction.user.id), enabled)
+        note = "Automatic collection is disabled until the bot's Message Content intent is enabled." if enabled and not monitor_messages else ""
+        await interaction.followup.send(f"Feedback collection {'enabled' if enabled else 'disabled'} for {channel.mention}. {note}", ephemeral=True)
+
+    @bot.tree.command(name="feedback", description="Submit product feedback")
+    async def feedback(interaction: discord.Interaction, text: str):
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message("Use this command in a configured server channel.", ephemeral=True)
+            return
+        if not text.strip() or len(text) > 4000:
+            await interaction.response.send_message("Enter feedback between 1 and 4,000 characters.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        saved = await db.save_discord_feedback(str(interaction.guild_id), str(interaction.channel_id), str(interaction.id), "command", None, str(interaction.user.id), text.strip(), None)
+        await interaction.followup.send("Feedback saved." if saved else "This channel is not configured for feedback, or this submission was already saved.", ephemeral=True)
+
+    @app_commands.context_menu(name="Submit feedback")
+    async def submit_feedback(interaction: discord.Interaction, message: discord.Message):
+        if not interaction.guild_id or not message.guild or message.guild.id != interaction.guild_id or message.author.bot:
+            await interaction.response.send_message("Select a community message in this server.", ephemeral=True)
+            return
+        if not message.content or not message.content.strip():
+            await interaction.response.send_message("This message has no accessible text to submit.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        saved = await db.save_discord_feedback(str(interaction.guild_id), str(message.channel.id), str(message.id), "message", str(message.id), str(message.author.id), message.content, message.jump_url)
+        await interaction.followup.send("Feedback saved." if saved else "This channel is not configured for feedback, or this message was already saved.", ephemeral=True)
+
+    bot.tree.add_command(submit_feedback)
 
     def repos_for(interaction):
         return guild_repos.get(str(interaction.guild_id), []) if interaction.guild_id else []
@@ -176,7 +233,8 @@ async def run():
         await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "8080"))).start()
         worker = asyncio.create_task(notification_worker(db, session))
         token = os.environ.get("DISCORD_BOT_TOKEN")
-        bot = create_discord_bot(db, guild_repos) if token else None
+        monitor_messages = os.environ.get("DISCORD_MONITOR_MESSAGES", "false").lower() == "true"
+        bot = create_discord_bot(db, guild_repos, monitor_messages) if token else None
         try:
             if bot:
                 async with bot:

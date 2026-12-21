@@ -36,9 +36,30 @@ class Database:
             "CREATE TABLE IF NOT EXISTS issues (repository text NOT NULL, issue_number integer NOT NULL, title text NOT NULL, url text NOT NULL, author text, created_at timestamptz, PRIMARY KEY(repository, issue_number))",
             "CREATE TABLE IF NOT EXISTS product_commands (comment_id bigint PRIMARY KEY, repository text NOT NULL, issue_number integer NOT NULL, author text, arguments text NOT NULL, comment_url text, created_at timestamptz)",
             "CREATE TABLE IF NOT EXISTS notification_outbox (id bigserial PRIMARY KEY, delivery_id text NOT NULL REFERENCES github_deliveries(delivery_id), destination text NOT NULL, content text NOT NULL, status text NOT NULL DEFAULT 'pending', attempts integer NOT NULL DEFAULT 0, next_attempt_at timestamptz NOT NULL DEFAULT now(), locked_until timestamptz, last_error text, UNIQUE(delivery_id, destination))",
+            "CREATE TABLE IF NOT EXISTS discord_feedback_channels (guild_id text NOT NULL, channel_id text NOT NULL, configured_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (guild_id, channel_id))",
+            "CREATE TABLE IF NOT EXISTS discord_feedback (id bigserial PRIMARY KEY, guild_id text NOT NULL, channel_id text NOT NULL, source_id text NOT NULL, source_kind text NOT NULL, message_id text, author_id text NOT NULL, content text NOT NULL, source_url text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (guild_id, source_kind, source_id))",
+            "CREATE TABLE IF NOT EXISTS github_events (delivery_id text PRIMARY KEY, repository text NOT NULL, installation_id bigint, event_type text NOT NULL, action text, payload jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now())",
         ]
         for statement in statements:
             await self.query(statement)
+
+    async def save_github_event(self, delivery, repo, installation_id, event, payload):
+        await self.query("INSERT INTO github_events(delivery_id,repository,installation_id,event_type,action,payload) VALUES($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT(delivery_id) DO NOTHING", [delivery, repo, installation_id, event, payload.get('action'), __import__('json').dumps(payload)])
+
+    async def configure_channel(self, guild_id, channel_id, user_id, enabled):
+        if enabled:
+            await self.query("INSERT INTO discord_feedback_channels(guild_id,channel_id,configured_by) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", [guild_id, channel_id, user_id])
+        else:
+            await self.query("DELETE FROM discord_feedback_channels WHERE guild_id=$1 AND channel_id=$2", [guild_id, channel_id])
+
+    async def channel_enabled(self, guild_id, channel_id):
+        return bool(await self.query("SELECT 1 FROM discord_feedback_channels WHERE guild_id=$1 AND channel_id=$2", [guild_id, channel_id]))
+
+    async def save_discord_feedback(self, guild_id, channel_id, source_id, source_kind, message_id, author_id, content, source_url):
+        rows = await self.query("""INSERT INTO discord_feedback(guild_id,channel_id,source_id,source_kind,message_id,author_id,content,source_url)
+          SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE EXISTS (SELECT 1 FROM discord_feedback_channels WHERE guild_id=$1 AND channel_id=$2)
+          ON CONFLICT(guild_id,source_kind,source_id) DO NOTHING RETURNING id""", [guild_id, channel_id, source_id, source_kind, message_id, author_id, content, source_url])
+        return bool(rows)
 
     async def record_issue(self, delivery, repo, issue, destinations):
         content = f"New product issue in {repo}: #{issue['number']} {issue['title']}\n{issue['html_url']}"[:1900]

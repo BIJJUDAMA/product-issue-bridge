@@ -24,11 +24,18 @@ class MemoryStore:
     async def record_command(self, *args):
         self.events.append(args)
 
+    async def save_github_event(self, *args):
+        self.github_event = args
+
+    async def save_discord_feedback(self, *args):
+        self.discord_feedback = args
+        return True
+
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_discord_commands_are_registered(self):
         bot = create_discord_bot(None, {})
-        self.assertEqual({command.name for command in bot.tree.get_commands()}, {'issues', 'issue', 'requests'})
+        self.assertEqual({command.name for command in bot.tree.get_commands()}, {'issues', 'issue', 'requests', 'feedback', 'feedback-channel', 'Submit feedback'})
         await bot.close()
 
     async def test_signature_routing_and_commands(self):
@@ -46,10 +53,29 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 202)
             self.assertEqual(store.events[0][1], 'owner/repo')
             self.assertEqual(store.events[0][3], ['channel-a', 'channel-b'])
+            self.assertEqual(store.github_event[3], 'issues')
             other = body.replace(b'Owner/Repo', b'Owner/Other')
             signature = 'sha256=' + hmac.new(b'secret', other, hashlib.sha256).hexdigest()
             response = await client.post('/webhooks/github', data=other, headers={**headers, 'X-Hub-Signature-256': signature})
             self.assertEqual(response.status, 403)
+
+    async def test_github_app_discussion_recorded_for_installed_repo(self):
+        store = MemoryStore()
+        async with TestClient(TestServer(create_app(store, 'secret', {}))) as client:
+            body = json.dumps({'action': 'created', 'installation': {'id': 42}, 'repository': {'full_name': 'Team/Product'}, 'discussion': {'title': 'Idea'}}).encode()
+            signature = 'sha256=' + hmac.new(b'secret', body, hashlib.sha256).hexdigest()
+            response = await client.post('/webhooks/github', data=body, headers={'X-GitHub-Event': 'discussion', 'X-GitHub-Delivery': 'discussion-1', 'X-Hub-Signature-256': signature})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(store.github_event[:4], ('discussion-1', 'team/product', 42, 'discussion'))
+
+    async def test_monitored_messages_are_saved_with_attribution(self):
+        from types import SimpleNamespace
+        store = MemoryStore()
+        bot = create_discord_bot(store, {}, monitor_messages=True)
+        message = SimpleNamespace(guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=2), author=SimpleNamespace(id=3, bot=False), id=4, content='Please add PDF export.', jump_url='https://discord.com/channels/1/2/4')
+        await bot.on_message(message)
+        self.assertEqual(store.discord_feedback, ('1', '2', '4', 'message', '4', '3', 'Please add PDF export.', 'https://discord.com/channels/1/2/4'))
+        await bot.close()
 
 
 @unittest.skipUnless(os.environ.get('TEST_DATABASE_URL'), 'TEST_DATABASE_URL not set')

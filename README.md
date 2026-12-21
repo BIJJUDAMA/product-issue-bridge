@@ -1,6 +1,6 @@
 # Issuebridge
 
-Issuebridge records GitHub issues and product requests in Neon, sends new-issue notifications to Discord channels, and provides Discord slash commands and a public issue dashboard. A single service supports multiple repositories and Discord servers.
+Athena collects Discord feedback and GitHub events in Neon. The Discord and GitHub sources are independently configured and support multiple servers and repositories. No UH2 ingestion API or semantic processing is required.
 
 ## Run the bot
 
@@ -10,10 +10,13 @@ In the `bot/` directory, use Python 3.11 or newer. Install with `pip install .` 
 - `GITHUB_WEBHOOK_SECRET`: a long random secret, also configured on the GitHub webhooks.
 - `DISCORD_ROUTES`: JSON mapping lowercase `owner/repo` to arrays of Discord incoming webhook URLs. Example: `{"team/product":["https://discord.com/api/webhooks/ID/TOKEN"]}`. An empty array records issues without sending notifications. You can supply the UTF-8 JSON encoded as `DISCORD_ROUTES_BASE64` instead.
 - `DISCORD_BOT_TOKEN`: Discord application bot token. If omitted, GitHub ingestion still runs, but Discord slash commands are disabled.
+- `DISCORD_MONITOR_MESSAGES`: set `true` after enabling the Message Content privileged intent for the application in the Discord Developer Portal. Without it, automatic message collection is disabled; explicit `/feedback` works.
 - `DISCORD_GUILD_REPOS`: JSON mapping Discord server IDs to repository names, e.g. `{"123456789012345678":["team/product"]}`. Commands only return records mapped to the calling server; DMs are denied. Everyone able to use commands in a mapped server can see those repository records, so use appropriate Discord permissions.
 - `PORT`: HTTP listening port, default `8080`.
 
-Create a GitHub webhook per repository targeting `https://YOUR-SERVICE/webhooks/github` with JSON content, the configured secret, and the Issues and Issue comments events. `/product some request` in an issue or pull request comment stores the request; it does not execute actions. Anyone able to comment can submit a request. The Discord bot provides `/issues`, `/issue number`, and `/requests`; invite it with bot and applications.commands scopes. Commands are synchronized globally when the bot starts and may take time to appear.
+Invite the bot with `bot` and `applications.commands` scopes. A server manager uses `/feedback-channel` to enable or disable a channel. In enabled channels, the bot records non-bot text messages when message monitoring is enabled. `/feedback` submits text, and the **Submit feedback** message menu saves a message with its author and original link. Only explicitly enabled channels are collected. Data already collected is retained when a channel is disabled. Discord gateway events may be missed while the bot is offline; this service does not backfill history.
+
+GitHub events are saved in `github_events` with delivery ID, repository, installation ID if present, event/action and full payload. Supported types include issues, issue comments, discussions and discussion comments, pull requests and reviews, checks, workflows and releases. The current repository webhook uses the configured secret. To receive events from other repositories through a GitHub App, the App must be registered separately with this endpoint and secret, appropriate permissions and event subscriptions, then installed on those repositories. GitHub App registration and installation UI are not implemented here. `/product` comments and new issues additionally populate the existing issue tables.
 
 Deploy the bot on FadeHost with `bot/` as the working directory and `python -m app.main` as the start command. Its GitHub webhook endpoint needs a public web address. All instances sharing a database should have the same routing configuration and webhook secret. Webhook tokens, bot token, and database URL are credentials; do not commit them. Discord webhook URLs are stored in the outbox table, so restrict database access.
 
@@ -23,6 +26,6 @@ Deploy `dashboard/` as the Vercel project root. Set `DATABASE_URL` and `PUBLIC_R
 
 ## Operations
 
-The service deduplicates webhook deliveries and persists notification jobs before acknowledging GitHub. Notification delivery is at least once: a crash after Discord accepts a message can produce a duplicate. Failed notifications retry with backoff. GitHub failures may require manual redelivery. Changing a route affects new issues only; queued notifications retain their original URL. There is no automated retention policy.
+The service deduplicates GitHub deliveries and Discord message IDs. Full GitHub payloads and Discord message content are stored, potentially including private data; restrict database access and configure a retention policy appropriate to your community. GitHub failures may require manual redelivery. Existing GitHub-to-Discord notifications use at-least-once delivery; a crash can cause duplicates. There is no automated retention policy.
 
 Run `python -m unittest discover -s tests -v`; set `TEST_DATABASE_URL` to run the integration test against a disposable Neon database. The test deletes its own test records.
