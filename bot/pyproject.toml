@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "product-issue-bridge"
+version = "0.2.0"
+description = "GitHub product issue bridge for Discord"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.10,<4", "discord.py>=2.4,<3", "psycopg[binary]>=3.2,<4"]
+
+[project.scripts]
+product-issue-bridge = "app.main:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

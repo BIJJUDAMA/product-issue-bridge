@@ -1,23 +1,28 @@
-# Product issue bridge
+# Issuebridge
 
-A single Node service can receive GitHub webhooks for many repositories, record new issues and `/product` issue or pull-request comments in PostgreSQL (including Neon), and notify one or more Discord channels per repository. `/product text` only records the request; it does not change GitHub or trigger actions. Anyone allowed to comment can submit a request, so treat it as untrusted input.
+Issuebridge records GitHub issues and product requests in Neon, sends new-issue notifications to Discord channels, and provides Discord slash commands and a public issue dashboard. A single service supports multiple repositories and Discord servers.
 
-## Configuration
+## Run the bot
 
-Use Node 22 or newer and run `npm ci`, then provide the environment variables in `.env.example` to the process (the app does not load `.env` automatically). `DATABASE_URL` is a Neon PostgreSQL connection string with SSL. `GITHUB_WEBHOOK_SECRET` is a long random shared secret. `DISCORD_ROUTES` is a JSON object: each lowercase `owner/repository` maps to an array of Discord incoming webhook URLs, e.g. `{"team/product":["https://discord.com/api/webhooks/ID/TOKEN"]}`. A repository needs a route to accept events; multiple repositories can point to the same channel and each can have multiple destinations. URLs are credentials: store them as secrets, not in Git. Instances sharing a database must use the same routing configuration and webhook secret.
+In the `bot/` directory, use Python 3.11 or newer. Install with `pip install .` and run `python -m app.main`. Set the environment variables below in your hosting provider; the application does not load `.env` automatically.
 
-Start with `npm start`; `GET /health` checks the database. Tables are created on startup. Changes to `DISCORD_ROUTES` require a restart. Outbox entries retain their destination from the moment the issue is recorded; changing routes does not reroute queued entries.
+- `DATABASE_URL`: Neon PostgreSQL connection string with SSL. The service creates its tables at startup.
+- `GITHUB_WEBHOOK_SECRET`: a long random secret, also configured on the GitHub webhooks.
+- `DISCORD_ROUTES`: JSON mapping lowercase `owner/repo` to arrays of Discord incoming webhook URLs. Example: `{"team/product":["https://discord.com/api/webhooks/ID/TOKEN"]}`. An empty array records issues without sending notifications. You can supply the UTF-8 JSON encoded as `DISCORD_ROUTES_BASE64` instead.
+- `DISCORD_BOT_TOKEN`: Discord application bot token. If omitted, GitHub ingestion still runs, but Discord slash commands are disabled.
+- `DISCORD_GUILD_REPOS`: JSON mapping Discord server IDs to repository names, e.g. `{"123456789012345678":["team/product"]}`. Commands only return records mapped to the calling server; DMs are denied. Everyone able to use commands in a mapped server can see those repository records, so use appropriate Discord permissions.
+- `PORT`: HTTP listening port, default `8080`.
 
-An empty array (for example `{"team/product":[]}`) allows a repository's issues and commands to be stored before any Discord channel is connected; past issues are not sent when a channel is added later.
+Create a GitHub webhook per repository targeting `https://YOUR-SERVICE/webhooks/github` with JSON content, the configured secret, and the Issues and Issue comments events. `/product some request` in an issue or pull request comment stores the request; it does not execute actions. Anyone able to comment can submit a request. The Discord bot provides `/issues`, `/issue number`, and `/requests`; invite it with bot and applications.commands scopes. Commands are synchronized globally when the bot starts and may take time to appear.
 
-For command-line environments that make JSON quoting difficult, `DISCORD_ROUTES_BASE64` may instead contain the UTF-8 JSON encoded as base64. If both variables are set, `DISCORD_ROUTES` takes precedence. Base64 does not protect the webhook URLs; handle it as a secret.
+Deploy the bot on FadeHost with `bot/` as the working directory and `python -m app.main` as the start command. Its GitHub webhook endpoint needs a public web address. All instances sharing a database should have the same routing configuration and webhook secret. Webhook tokens, bot token, and database URL are credentials; do not commit them. Discord webhook URLs are stored in the outbox table, so restrict database access.
 
-For each GitHub repository, create a webhook pointing to `https://YOUR-APP/webhooks/github`, with content type `application/json`, the same secret, and **Issues** and **Issue comments** events. Add the repository to `DISCORD_ROUTES` and create its Discord channel webhook first. Use a separate deployment and secret when repositories do not belong to the same trust boundary: all repositories using this deployment share the signing secret.
+## Dashboard
 
-Deploy to FadeHost as a Node web app with a public web address and port 8080, setting the variables as private environment values. FadeHost deploys from a Git repository; connect GitHub in its panel if the repository is private. Do not put credentials in Git or paste them into issue comments.
+Deploy `dashboard/` as the Vercel project root. Set `DATABASE_URL` and `PUBLIC_REPOS` in Vercel. `PUBLIC_REPOS` is a JSON array of explicitly public repository names, e.g. `["team/product"]`; it defaults to an empty list. Anyone with the dashboard URL can read issue titles, authors, and links for those repositories. Do not include a private repository unless you intend to publish those details. The dashboard does not display `/product` requests.
 
-## Data and delivery
+## Operations
 
-`issues` contains repository, issue number, title, URL, author, and creation time. `product_commands` contains comment ID, repository, issue number, author, arguments, comment URL and creation time. `github_deliveries` deduplicates delivery IDs, and `notification_outbox` stores pending/sent notifications, including Discord webhook credentials. Restrict database access accordingly. There is no retention policy or administrative UI yet.
+The service deduplicates webhook deliveries and persists notification jobs before acknowledging GitHub. Notification delivery is at least once: a crash after Discord accepts a message can produce a duplicate. Failed notifications retry with backoff. GitHub failures may require manual redelivery. Changing a route affects new issues only; queued notifications retain their original URL. There is no automated retention policy.
 
-Notifications are retried with backoff. A crash after Discord accepts a message but before the database records success can cause a duplicate; delivery is at least once. GitHub does not automatically redeliver every failed webhook, so monitor deliveries and manually redeliver failures. Removing or rotating a Discord webhook also requires addressing any queued entries containing the old URL.
+Run `python -m unittest discover -s tests -v`; set `TEST_DATABASE_URL` to run the integration test against a disposable Neon database. The test deletes its own test records.
