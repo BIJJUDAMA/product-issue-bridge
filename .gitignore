@@ -3,6 +3,7 @@ node_modules/
 *.egg-info/
 __pycache__/
 .vercel/
+.taste-skill/
 .env
 .env.*
 !.env.example
