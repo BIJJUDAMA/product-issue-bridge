@@ -31,6 +31,9 @@ class MemoryStore:
         self.discord_feedback = args
         return True
 
+    async def configure_channel(self, *args):
+        self.channel_configuration = args
+
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def test_discord_commands_are_registered(self):
@@ -75,6 +78,21 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=2), author=SimpleNamespace(id=3, bot=False), id=4, content='Please add PDF export.', jump_url='https://discord.com/channels/1/2/4')
         await bot.on_message(message)
         self.assertEqual(store.discord_feedback, ('1', '2', '4', 'message', '4', '3', 'Please add PDF export.', 'https://discord.com/channels/1/2/4'))
+        await bot.close()
+
+    async def test_channel_setup_requires_server_manager(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        store = MemoryStore()
+        bot = create_discord_bot(store, {})
+        interaction = SimpleNamespace(guild_id=1, permissions=SimpleNamespace(manage_guild=False), user=SimpleNamespace(id=3), response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+        channel = SimpleNamespace(id=2, guild=SimpleNamespace(id=1), mention='#feedback')
+        command = bot.tree.get_command('feedback-channel')
+        await command.callback(interaction, channel, True)
+        self.assertFalse(hasattr(store, 'channel_configuration'))
+        interaction.permissions.manage_guild = True
+        await command.callback(interaction, channel, True)
+        self.assertEqual(store.channel_configuration, ('1', '2', '3', True))
         await bot.close()
 
 
