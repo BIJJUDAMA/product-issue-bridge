@@ -1,8 +1,8 @@
 import { createApp } from './app.js';
 import { createStore } from './store.js';
-const { DATABASE_URL, GITHUB_WEBHOOK_SECRET, DISCORD_ROUTES, PORT = '8080' } = process.env;
-if (!DATABASE_URL || !GITHUB_WEBHOOK_SECRET || !DISCORD_ROUTES) throw new Error('DATABASE_URL, GITHUB_WEBHOOK_SECRET and DISCORD_ROUTES are required');
-const rawRoutes = JSON.parse(DISCORD_ROUTES);
+const { DATABASE_URL, GITHUB_WEBHOOK_SECRET, DISCORD_ROUTES, DISCORD_ROUTES_BASE64, PORT = '8080' } = process.env;
+if (!DATABASE_URL || !GITHUB_WEBHOOK_SECRET || (!DISCORD_ROUTES && !DISCORD_ROUTES_BASE64)) throw new Error('DATABASE_URL, GITHUB_WEBHOOK_SECRET and Discord routes are required');
+const rawRoutes = JSON.parse(DISCORD_ROUTES ?? Buffer.from(DISCORD_ROUTES_BASE64, 'base64').toString('utf8'));
 if (!rawRoutes || Array.isArray(rawRoutes) || typeof rawRoutes !== 'object') throw new Error('DISCORD_ROUTES must be an object');
 const routes = Object.create(null);
 for (const [repo, urls] of Object.entries(rawRoutes)) {

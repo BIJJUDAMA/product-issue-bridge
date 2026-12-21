@@ -10,6 +10,8 @@ Start with `npm start`; `GET /health` checks the database. Tables are created on
 
 An empty array (for example `{"team/product":[]}`) allows a repository's issues and commands to be stored before any Discord channel is connected; past issues are not sent when a channel is added later.
 
+For command-line environments that make JSON quoting difficult, `DISCORD_ROUTES_BASE64` may instead contain the UTF-8 JSON encoded as base64. If both variables are set, `DISCORD_ROUTES` takes precedence. Base64 does not protect the webhook URLs; handle it as a secret.
+
 For each GitHub repository, create a webhook pointing to `https://YOUR-APP/webhooks/github`, with content type `application/json`, the same secret, and **Issues** and **Issue comments** events. Add the repository to `DISCORD_ROUTES` and create its Discord channel webhook first. Use a separate deployment and secret when repositories do not belong to the same trust boundary: all repositories using this deployment share the signing secret.
 
 Deploy to FadeHost as a Node web app with a public web address and port 8080, setting the variables as private environment values. FadeHost deploys from a Git repository; connect GitHub in its panel if the repository is private. Do not put credentials in Git or paste them into issue comments.
